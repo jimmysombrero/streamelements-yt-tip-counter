@@ -2,9 +2,9 @@
    The {{...}} values are filled in by StreamElements from the widget's Settings
    panel, so the styling applies even before any JavaScript runs. */
 :root {
-  --font: "Nunito", "Arial Narrow", "Roboto Condensed", sans-serif;
-  --size: 30px;
-  --weight: bold;
+  --font: "{{fontFamily}}", "Bahnschrift", "Arial Narrow", "Roboto Condensed", sans-serif;
+  --size: {{fontSize}}px;
+  --weight: {{fontWeight}};
   --letter-spacing: 0.01em;
   --color: {{textColor}};
   --outline-color: {{outlineColor}};
