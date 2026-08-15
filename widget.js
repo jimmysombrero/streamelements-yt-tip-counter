@@ -243,19 +243,6 @@ function isPrivileged(data, nick) {
     return false;
   }
 
-  // Badges arrive either as an array of objects or as the raw IRC string
-  // ("broadcaster/1,subscriber/12"). Compare badge names exactly — a substring
-  // test would also match a badge URL that merely contains the word.
-  const raw = data.badges || tags.badges || '';
-  const names = Array.isArray(raw)
-    ? raw.map((b) => String((b && (b.type || b.name)) || ''))
-    : String(raw).split(',').map((b) => b.split('/')[0]);
-  if (names.some((n) => n.toLowerCase() === 'broadcaster' || n.toLowerCase() === 'moderator')) {
-    return true;
-  } else {
-    return false;
-  }
-
   // Escape hatch: if StreamElements ever delivers badges in a shape we do not
   // recognise, naming yourself in the settings keeps the commands usable.
   return cfg.commandUsers.includes(String(nick || '').toLowerCase());
@@ -286,7 +273,7 @@ function adjustTotal(sign, args, msgId, nick) {
 
   if (state.events.some((e) => e.id === msgId)) return;
 
-  state.events.push({ id: msgId, at: Date.now(), amount, currency, cents, manual: true, by: nick });
+  state.events.push({ id: msgId, at: Date.now(), amount: amount, currency: currency, manual: true, by: nick });
   state.lastEventAt = Date.now();
   if (!state.startedAt) state.startedAt = Date.now();
   prune();
@@ -308,7 +295,8 @@ function handleSuperStickerMessage(event) {
     msgId: msgId,
     user: user,
     amount: amount,
-    currency: currency
+    currency: currency,
+    at: Date.now()
   }
 
   log('super sticker info: event', event);
@@ -330,7 +318,8 @@ function handleTipMessage(event) {
     msgId: msgId,
     user: user,
     amount: donationAmount,
-    currency: currency
+    currency: currency,
+    at: Date.now()
   }
 
   handleTipData(ytTip);
@@ -344,23 +333,16 @@ function handleTipData(ytTip) {
 
   const cents = toUsdCents(ytTip.amount, ytTip.currency);
 
-  // YouTube caps a single Super Chat at $500, so anything larger did not come
-  // from a real purchase. Cheap insurance against a viewer typing a fake line.
-  if (cfg.maxSuperChatUsd > 0 && cents > cfg.maxSuperChatUsd * 100) {
-    console.warn(
-      `[yt-tips] ignoring an implausible Super Chat of ${formatUsd(cents)} from ${ytTip.user} ` +
-        `(limit ${formatUsd(cfg.maxSuperChatUsd * 100)}). Raise it in the widget settings if this was real.`,
-    );
-    return;
-  }
-
   state.events.push({
     id: ytTip.msgId,
     at: Date.now(),
     amount: ytTip.amount,
     currency: ytTip.currency,
-    cents: cents
+    cents: cents,
+    manual: false,
+    by: ytTip.user
   });
+
   state.lastEventAt = Date.now();
   if (!state.startedAt) state.startedAt = Date.now();
   prune();
@@ -405,7 +387,9 @@ function handleMessage(event) {
     at: Date.now(),
     amount: 0,
     currency: '',
-    cents: 0
+    cents: 0,
+    manual: false,
+    by: user 
   });
 
   state.lastEventAt = Date.now();
@@ -417,21 +401,6 @@ function handleMessage(event) {
 }
 
 // --- settings ---------------------------------------------------------------
-
-function loadGoogleFont(name) {
-  const href =
-    `https://fonts.googleapis.com/css2?family=${encodeURIComponent(name)}` +
-    ':wght@400;600;700;800&display=swap';
-  let link = document.getElementById('yt-tips-font');
-  if (!link) {
-    link = document.createElement('link');
-    link.id = 'yt-tips-font';
-    link.rel = 'stylesheet';
-    document.head.appendChild(link);
-  }
-  if (link.getAttribute('href') !== href) link.setAttribute('href', href);
-}
-
 function applyFields(f) {
   const pick = (key, fallback) => (f[key] === undefined || f[key] === '' ? fallback : f[key]);
 
@@ -450,11 +419,6 @@ function applyFields(f) {
   cfg.hideWhenZero = pick('hideWhenZero', 'no') === 'yes';
   cfg.storeKey = String(pick('storeKey', cfg.storeKey)).trim() || 'ytSuperChatTotal';
   cfg.debug = pick('debug', 'no') === 'yes';
-
-  // Colours, size and alignment come straight from the CSS tab via {{...}}
-  // interpolation the only thing left to do here is make sure the chosen font
-  // is actually loaded.
-  if (f.fontFamily) loadGoogleFont(f.fontFamily);
 }
 
 // --- StreamElements lifecycle ----------------------------------------------
