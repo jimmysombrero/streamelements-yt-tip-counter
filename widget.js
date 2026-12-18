@@ -1,20 +1,14 @@
 /* StreamElements custom widget JS tab
  *
- * Tallies YouTube Super Chats that RestreamBot relays into Twitch chat, e.g.
- *   RestreamBot: [YouTube: @user] Super Chat - 7.77 USD
- * converts each to USD, and keeps a running per-stream total.
  */
 
 // --- configuration (populated from the widget's Settings panel) --------------
 const cfg = {
   labelText: 'YouTube Tips:',
-  includeSuperStickers: true,
-  maxSuperChatUsd: 500,
   resetCommand: '!tipsreset',
   addCommand: '!tipsadd',
   removeCommand: '!tipsremove',
-  commandUsers: [],
-  resetAfterHours: 5,
+  resetAfterHours: 0,
   hideWhenZero: false,
   storeKey: 'ytSuperChatTotal',
   debug: false,
@@ -33,12 +27,12 @@ let state = {
   /** Cents from events already pruned out of the list below. */
   carriedCents: 0,
   events: [],
+  pruneIds: []
 };
 
 let rates = null;
 let ratesFetchedAt = 0;
 let persistTimer = null;
-let prevMsgId = '';
 
 // Last-resort rates (units per 1 USD) if the rate feed cannot be reached.
 const FALLBACK_RATES = {
@@ -155,30 +149,75 @@ function persist() {
   // Debounced: a burst of Super Chats results in one write, not five.
   persistTimer = setTimeout(() => {
     if (typeof SE_API === 'undefined' || !SE_API.store) return;
-    SE_API.store.set(cfg.storeKey, state).catch?.((err) => log('store.set failed', err));
+
+    try {
+      Promise.resolve(SE_API.store.set(cfg.storeKey, state)).catch((error) => console.warn('[yt-tips] could not persist total', error));
+    } catch (error) {
+      console.warn('[yt-tips] store.set threw', error);
+    }
+
   }, 800);
 }
 
 function prune() {
+  if (!Array.isArray(state.pruneIds)) state.pruneIds = [];
+
   while (state.events.length > MAX_EVENTS) {
     const dropped = state.events.shift();
     state.carriedCents += dropped.cents || 0;
+    state.pruneIds.push(dropped.id);
+  }
+
+  if (state.pruneIds.length > 500) {
+    state.pruneIds = state.pruneIds.slice(-500);
   }
 }
 
 /** Union by message id, so concurrent widget instances converge. */
 function mergeState(incoming) {
-  if (!incoming || incoming.version !== state.version) return false;
+  if (!incoming || !Array.isArray(incoming.events)) return false;
+
+  if (incoming.version > state.version) {
+    const cutoff = incoming.startedAt || 0;
+    const kept = (state.events || []).filter((e) => e && (e.at || 0) > cutoff);
+
+    state = {...incoming, events: kept};
+
+    if(kept.length) {
+      state.lastEventAt = kept.reduce((max, e) => Math.max(max, e.at || 0), state.lastEventAt || 0);
+      log('kept ${kept.length} local event(s) that arrived after the peer reset');
+    }
+
+    prune();
+    return true;
+  }
+
+  if (incoming.version < state.version) return false;
 
   const known = new Set(state.events.map((e) => e.id));
+
+  for (const id of state.pruneIds || []) {
+    known.add(id);
+  }
+
   const added = (incoming.events || []).filter((e) => e && !known.has(e.id));
   const carriedGrew = (incoming.carriedCents || 0) > (state.carriedCents || 0);
 
   if (!added.length && !carriedGrew) return false;
 
+  const theirPruned = new Set(incoming.pruneIds || []);
+
   state.carriedCents = Math.max(state.carriedCents || 0, incoming.carriedCents || 0);
-  state.events = state.events.concat(added).sort((a, b) => (a.at || 0) - (b.at || 0));
-  state.startedAt = Math.min(state.startedAt || Infinity, incoming.startedAt || Infinity) || Date.now();
+  state.events = state.events
+    .filter((e) => !(carriedGrew && theirPruned.has(e.id)))
+    .concat(added)
+    .sort((a, b) => (a.at || 0) - (b.at || 0));
+
+  const candidates = [state.startedAt, incoming.startedAt]
+    .filter((t) => Number.isFinite(t) && t > 0);
+
+  state.startedAt = candidates.length ? Math.min(...candidates) : Date.now();
+
   state.lastEventAt = Math.max(state.lastEventAt || 0, incoming.lastEventAt || 0);
   prune();
   return true;
@@ -186,11 +225,12 @@ function mergeState(incoming) {
 
 function resetTally(reason) {
   state = {
-    version: 1,
+    version: (state.version || 0) + 1,
     startedAt: Date.now(),
     lastEventAt: 0,
     carriedCents: 0,
     events: [],
+    pruneIds: []
   };
   lastRendered = null;
   log('tally reset:', reason);
@@ -203,26 +243,74 @@ async function restore() {
     render();
     return;
   }
+
+  // Capture the version before the async read so we can tell whether anything
+  // mutated our state (e.g. a !tipsreset, or a kvstore merge) while the read
+  // was in flight. If it did, we prefer the live state over the read snapshot.
+  const versionAtEntry = state.version;
+
   try {
     const stored = await SE_API.store.get(cfg.storeKey);
-    if (stored && stored.version === 1 && Array.isArray(stored.events)) {
-      const idleMs = Date.now() - (stored.lastEventAt || stored.startedAt || 0);
-      const staleMs = cfg.resetAfterHours * 3600 * 1000;
+    const valid = !!(stored && stored.version >= 1 && Array.isArray(stored.events));
 
-      // The widget reloads when the overlay loads, i.e. when you start
-      // streaming. A long gap means this is a new stream, so start at zero;
-      // a short one means OBS restarted mid-stream, so pick the total back up.
-      if (cfg.resetAfterHours > 0 && idleMs > staleMs) {
-        log(`stored total is ${Math.round(idleMs / 3600000)}h old starting a new stream total`);
-        resetTally('stale');
-        return;
-      }
-      state = stored;
+    // Local state changed during the read — keep it, discard the stale snapshot.
+    if (state.version !== versionAtEntry) {
       prune();
-      log('resumed total', formatUsd(totalCents()), `(${state.events.length} events)`);
-    } else {
-      state.startedAt = Date.now();
+      render();
+      return;
     }
+
+    // Events that arrived in memory while the read was in flight. Computed once,
+    // before any branch, so no path can lose them.
+    const storedIds = valid ? new Set(stored.events.filter(Boolean).map((e) => e.id)) : new Set();
+    const pruned = valid ? new Set(stored.pruneIds || []) : new Set();
+    const live = (state.events || []).filter(
+      (e) => e && !storedIds.has(e.id) && !pruned.has(e.id)
+    );
+
+    const idleMs = valid ? Date.now() - (stored.lastEventAt || stored.startedAt || 0) : 0;
+    const staleMs = cfg.resetAfterHours * 3600 * 1000;
+    const stale = valid && cfg.resetAfterHours > 0 && idleMs > staleMs;
+
+    if (stale) {
+      // New stream: drop the old total, but keep whatever arrived during this
+      // stream. Bump the version off the STORED version so this reset wins any
+      // later mergeState against a converged peer.
+      log(`stored total is ${Math.round(idleMs / 3600000)}h old starting a new stream total`);
+      state = {
+        version: (stored.version || 0) + 1,
+        startedAt: Date.now(),
+        lastEventAt: live.reduce((max, e) => Math.max(max, e.at || 0), 0),
+        carriedCents: 0,
+        events: live,
+        pruneIds: []
+      };
+    } else if (valid) {
+      state = stored;
+      if (live.length) {
+        // live is already deduped against stored events + pruneIds, so a plain
+        // concat is safe; re-sort so the list stays time-ordered.
+        state.events = state.events.concat(live)
+          .sort((a, b) => (a.at || 0) - (b.at || 0));
+        state.lastEventAt = live.reduce(
+          (max, e) => Math.max(max, e.at || 0),
+          state.lastEventAt || 0
+        );
+        log(`folded ${live.length} event(s) that arrived during restore`);
+      }
+    } else {
+      // No usable stored record: start fresh, keep any in-flight events.
+      state.startedAt = Date.now();
+      if (live.length) {
+        state.events = live;
+        state.lastEventAt = live.reduce((max, e) => Math.max(max, e.at || 0), 0);
+      }
+    }
+
+    prune();
+    log('resumed total', formatUsd(totalCents()), `(${state.events.length} events)`);
+    // Only skip the write on the no-op resume path (valid record, nothing new).
+    if (stale || live.length || !valid) persist();
   } catch (err) {
     log('store.get failed', err);
     state.startedAt = Date.now();
@@ -233,19 +321,15 @@ async function restore() {
 // --- chat handling ----------------------------------------------------------
 
 /** Broadcaster and moderators only. Everyone else is ignored. */
-function isPrivileged(data, nick) {
+function isPrivileged(data) {
   const isModerator = data.authorDetails.isChatModerator;
   const isOwner = data.authorDetails.isChatOwner;
   // Explicit moderator flag from Twitch.
-  if( isModerator === true || isOwner === true) {
+  if (isModerator === true || isOwner === true) {
     return true;
   } else {
     return false;
   }
-
-  // Escape hatch: if StreamElements ever delivers badges in a shape we do not
-  // recognise, naming yourself in the settings keeps the commands usable.
-  return cfg.commandUsers.includes(String(nick || '').toLowerCase());
 }
 
 /**
@@ -255,6 +339,10 @@ function isPrivileged(data, nick) {
  * the rest.
  */
 function adjustTotal(sign, args, msgId, nick) {
+  const known = new Set(state.events.map((e) => e.id));
+  for (const id of state.pruneIds || []) known.add(id);
+  if (known.has(msgId)) return;
+
   const amount = parseAmount(args[0] || '');
   if (!amount) {
     log(`could not read an amount from "${args.join(' ')}" try e.g. !tipsadd 7.77`);
@@ -271,9 +359,7 @@ function adjustTotal(sign, args, msgId, nick) {
     return;
   }
 
-  if (state.events.some((e) => e.id === msgId)) return;
-
-  state.events.push({ id: msgId, at: Date.now(), amount: amount, currency: currency, manual: true, by: nick });
+  state.events.push({ id: msgId, at: Date.now(), amount: amount, currency: currency, manual: true, by: nick, cents: cents });
   state.lastEventAt = Date.now();
   if (!state.startedAt) state.startedAt = Date.now();
   prune();
@@ -284,14 +370,24 @@ function adjustTotal(sign, args, msgId, nick) {
 }
 
 function handleSuperStickerMessage(event) {
-  const snippet = event.data.snippet;
+  const snippet = event.data.snippet || {};
   const superStickerDetails = snippet.superStickerDetails;
+  if (!superStickerDetails) {
+    log('super sticker without details, ignoring', event);
+    return;
+  }
+
   const currency = superStickerDetails.currency;
   const msgId = event.data.msgId;
-  const amount = Number(superStickerDetails.amountMicros)/1000000;
-  const user = event.data.displayName;
+  const amount = Number(superStickerDetails.amountMicros) / 1000000;
+  const user = event.data.displayName || (event.data.authorDetails && event.data.authorDetails.displayName) || 'unknown';
 
-  let ytTip = {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    log('super sticker with invalid amount, ignoring', superStickerDetails);
+    return;
+  }
+
+  const ytTip = {
     msgId: msgId,
     user: user,
     amount: amount,
@@ -309,12 +405,10 @@ function handleTipMessage(event) {
   const eventData = event.data;
   const user = eventData.username;
   const donationAmount = eventData.amount;
-  const donationMessage = eventData.message;
   const currency = eventData.currency;
   const msgId = event.activityId;
-  const type = event.type;
 
-  let ytTip = {
+  const ytTip = {
     msgId: msgId,
     user: user,
     amount: donationAmount,
@@ -326,12 +420,18 @@ function handleTipMessage(event) {
 }
 
 function handleTipData(ytTip) {
+  const amount = Number(ytTip.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    log('tip with invalid amount', ytTip);
+    return;
+  }
+
   if (state.events.some((e) => e.id === ytTip.msgId)) {
     log('duplicate message id, ignoring');
     return;
   }
 
-  const cents = toUsdCents(ytTip.amount, ytTip.currency);
+  const cents = toUsdCents(amount, ytTip.currency);
 
   state.events.push({
     id: ytTip.msgId,
@@ -352,12 +452,37 @@ function handleTipData(ytTip) {
   render();
 }
 
+function handleJewels(event) {
+  const msgId = event.activityId;
+  const user = event.data.username;
+
+  const amount = Number(event.data.amount);
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    log('Jewel event with invalid amount', event.data);
+    return;
+  }
+
+  const donationAmount = amount / 100;
+  const currency = "USD";
+
+  const ytTip = {
+    msgId: msgId,
+    user: user,
+    amount: donationAmount,
+    currency: currency,
+    at: Date.now()
+  };
+
+  handleTipData(ytTip);
+}
+
 function handleMessage(event) {
   const data = event.data;
   const msgId = data.id;
   const user = data.displayName;
   const text = data.text;
-  
+
   if (state.events.some((e) => e.id === msgId)) {
     log('duplicate message id, ignoring');
     return;
@@ -365,13 +490,13 @@ function handleMessage(event) {
 
   // Compare on the first word so "!tipsremove 5" can never be mistaken for
   // "!tipsreset", and so trailing text is ignored.
-  const words = text.split(/\s+/);
+  const words = String(text || '').split(/\s+/);
   const command = String(words[0] || '').toLowerCase();
   const args = words.slice(1);
   const is = (setting) => setting && command === setting.toLowerCase();
 
   if (is(cfg.resetCommand) || is(cfg.addCommand) || is(cfg.removeCommand)) {
-    if (!isPrivileged(data, user)) {
+    if (!isPrivileged(data)) {
       log('ignoring command from non-moderator', user);
       return;
     }
@@ -380,24 +505,7 @@ function handleMessage(event) {
     return;
   }
 
-  log('relay message:', text);
-
-  state.events.push({
-    id: msgId,
-    at: Date.now(),
-    amount: 0,
-    currency: '',
-    cents: 0,
-    manual: false,
-    by: user 
-  });
-
-  state.lastEventAt = Date.now();
-  if (!state.startedAt) state.startedAt = Date.now();
-  prune();
-
-  persist();
-  render();
+  return;
 }
 
 // --- settings ---------------------------------------------------------------
@@ -405,16 +513,9 @@ function applyFields(f) {
   const pick = (key, fallback) => (f[key] === undefined || f[key] === '' ? fallback : f[key]);
 
   cfg.labelText = String(pick('labelText', cfg.labelText));
-  cfg.includeSuperStickers = pick('includeSuperStickers', 'yes') !== 'no';
-  cfg.maxSuperChatUsd = Number(pick('maxSuperChatUsd', cfg.maxSuperChatUsd)) || 0;
   cfg.resetCommand = String(pick('resetCommand', cfg.resetCommand)).trim();
   cfg.addCommand = String(pick('addCommand', cfg.addCommand)).trim();
   cfg.removeCommand = String(pick('removeCommand', cfg.removeCommand)).trim();
-  cfg.commandUsers = String(pick('commandUsers', ''))
-    .toLowerCase()
-    .split(',')
-    .map((name) => name.trim().replace(/^@/, ''))
-    .filter(Boolean);
   cfg.resetAfterHours = Number(pick('resetAfterHours', cfg.resetAfterHours)) || 0;
   cfg.hideWhenZero = pick('hideWhenZero', 'no') === 'yes';
   cfg.storeKey = String(pick('storeKey', cfg.storeKey)).trim() || 'ytSuperChatTotal';
@@ -448,10 +549,12 @@ window.addEventListener('onEventReceived', (obj) => {
   if (listener === 'event' && event.type === 'superchat') {
     handleTipMessage(event);
     return;
-  } else if(listener === 'message' && event.data.snippet && event.data.snippet.type === 'superStickerEvent') {
+  } else if (listener === 'event' && event.type === 'jewels') {
+    handleJewels(event);
+  } else if (listener === 'message' && event.data.snippet && event.data.snippet.type === 'superStickerEvent') {
     handleSuperStickerMessage(event);
     return;
-  } else if(listener === 'message') {
+  } else if (listener === 'message') {
     handleMessage(event);
     return;
   }

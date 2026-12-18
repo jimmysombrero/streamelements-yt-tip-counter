@@ -41,7 +41,7 @@ overlay and only reads chat messages that StreamElements already hands to widget
 | Log parsing to the console | Off | Turn on while testing, see Troubleshooting. |
 | Label | `YouTube Tips:` | The text before the amount. |
 | Hide until the first Super Chat | No | Keeps the overlay clean at $0.00. |
-| Start a new total after … hours idle | 5 | How a new stream gets a fresh total. See below. |
+| Start a new total after … hours idle | 0 | How a new stream gets a fresh total. See below. |
 | Chat command to reset now | `!tipsreset` | You and your moderators only. |
 | Command to add to the total | `!tipsadd` | Manual fallback, see below. |
 | Command to subtract from the total | `!tipsremove` | Manual fallback, see below. |
@@ -82,13 +82,7 @@ way. Removing more than the current total floors it at $0.00 rather than going n
 ### Who can use the commands
 
 All three commands (`!tipsreset`, `!tipsadd`, `!tipsremove`) are restricted to **you and your
-moderators**. This is automatic — the widget reads Twitch's own badges, so there is no list to
-maintain. Subscribers, VIPs and regular viewers are refused and their attempts are logged.
-
-The *"Always allow these usernames"* setting is an **optional escape hatch and is empty by
-default**. StreamElements does not document the exact shape of the badge data it sends widgets,
-so if it ever arrives in a form the widget doesn't recognise and even you can't run the
-commands, put your username there to get back in. Under normal circumstances you never need it.
+moderators**. 
 
 All three command names are renameable in the settings.
 
@@ -99,10 +93,6 @@ in a browser (the overlay URL from StreamElements) and watch the console while a
 comes in. You will see either `relay message: …` (the bot was recognised) or nothing at all
 (the sender name did not match, check the *Relay bot username* setting).
 
-**Real Super Chats aren't being counted.** The parser deliberately accepts only the exact
-structure `[YouTube: @handle] Super Chat - 7.77 USD` (see *Can viewers fake a Super Chat?*), so
-if Restream changes the wording even slightly, nothing will count. Turn on console logging, copy
-the line the bot actually posted, and the pattern can be updated to match.
 
 **The number is doubled.** Two copies of the widget are counting, most likely the overlay is
 open in the StreamElements editor preview *and* in OBS. They de-duplicate by chat message id
@@ -113,20 +103,3 @@ different *Storage key* or close the editor.
 ([@fawazahmed0/currency-api](https://github.com/fawazahmed0/exchange-api)). If it is
 unreachable the widget falls back to an approximate built-in table and logs a warning, a few
 cents of drift is expected either way.
-
-## Development
-
-The widget logic can be exercised locally without StreamElements:
-
-```bash
-node widget/test/harness.mjs --playwright /path/to/playwright
-```
-
-It stubs `SE_API.store` and the `onWidgetLoad` / `onEventReceived` events, substitutes
-`{{fieldName}}` values into the HTML and CSS the way StreamElements does, feeds real
-RestreamBot-formatted lines through `widget.js`, asserts the rendered totals, and writes a
-screenshot to `widget/test/widget-render.png`.
-
-Styling lives in the CSS tab via `{{...}}` interpolation rather than being applied from JS, so
-the overlay looks right even if the script fails. `widget.js` only reads the *behavioural*
-fields (bot name, reset command, idle hours) from `fieldData`.

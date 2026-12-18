@@ -1,13 +1,4 @@
 {
-  "maxSuperChatUsd": {
-    "type": "number",
-    "label": "Ignore relayed Super Chats above this many USD (YouTube's own limit is 500; 0 = no limit)",
-    "value": 0,
-    "min": 0,
-    "max": 10000,
-    "step": 10,
-    "group": "Source"
-  },
   "debug": {
     "type": "dropdown",
     "label": "Log parsing to the browser console",
@@ -70,7 +61,7 @@
   "fontSize": {
     "type": "number",
     "label": "Font size (px)",
-    "value": 30,
+    "value": 44,
     "min": 10,
     "max": 200,
     "step": 1,
